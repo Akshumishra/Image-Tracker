@@ -3,8 +3,16 @@
 <h2>{{ file_kind }} generated</h2>
 <div class="card">
   <p><strong>Track ID:</strong> {{ doc_ref  }}</p>
-  <p><a class="btn" href="{{ file_url }}">Download {{ file_kind }}</a></p>
-  <p><a class="btn" href="{{ wrapper_url }}">Download HTML Wrapper</a></p>
+
+  <p><strong>Tracked image link</strong> (share this — every view is logged):</p>
+  <p><a class="btn" href="{{ track_img_url }}">Open tracked image</a></p>
+  <p><input type="text" readonly value="{{ track_img_url }}" style="width:100%;" onclick="this.select()"></p>
+
+  <p><strong>HTML / email embed code:</strong></p>
+  <p><textarea readonly rows="2" style="width:100%;" onclick="this.select()">{{ img_tag }}</textarea></p>
+
+  <hr>
+  <p><a class="btn" href="{{ file_url }}">Download raw {{ file_kind }} (not tracked)</a></p>
   {% if pdf_url %}
     <p><a class="btn" href="{{ pdf_url }}">Download PDF Wrapper (standard)</a></p>
     <p><a class="btn" href="{{ dl_pdf_url }}">Download PDF Wrapper (direct—logs on download)</a></p>

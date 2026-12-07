@@ -6,9 +6,10 @@ import requests
 from PIL import Image
 from flask import (
     Flask, render_template, request, redirect, url_for,
-    send_file, session, flash
+    send_file, session, flash, Response
 )
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from reportlab.pdfgen import canvas
@@ -25,6 +26,10 @@ OUTDIR = "generated"
 os.makedirs(OUTDIR, exist_ok=True)
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+# Behind Render/Heroku the app sits behind a proxy. Trust one layer of
+# X-Forwarded-* so url_for(_external=True) builds correct https links and
+# request.remote_addr reflects the real visitor IP (for geolocation).
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.secret_key = os.environ.get("SECRET_KEY", "0dfa3925ee9eaa47254d57543825fdbdefbae718afe9e368790086cbccc9acdd")
 # app.py (after app = Flask(...))
 app.config["TEMPLATES_AUTO_RELOAD"] = True
@@ -64,8 +69,29 @@ def init_db():
         username TEXT UNIQUE,
         password TEXT
     )''')
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_ref TEXT UNIQUE,
+        user_id TEXT
+    )''')
     conn.commit()
     conn.close()
+
+def register_document(doc_ref, user_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("INSERT OR REPLACE INTO documents (doc_ref, user_id) VALUES (?, ?)", (doc_ref, user_id))
+    conn.commit()
+    conn.close()
+
+def owner_of(doc_ref):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM documents WHERE doc_ref = ?", (doc_ref,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else "unknown"
 
 def insert_hit(doc_ref, user_id, ip, ua, lat=None, lon=None, city=None, region=None, country=None):
     conn = get_conn()
@@ -210,6 +236,10 @@ def make():
         base_image = Image.open(file.stream).convert("RGBA") if file and file.filename else Image.new("RGBA",(800,600),(255,255,255,255))
         doc_ref = shortuuid.uuid()[:8]
 
+        # Remember who owns this document so clicks/views are logged to them.
+        owner = "admin" if session.get("admin") else str(session.get("user_id"))
+        register_document(doc_ref, owner)
+
         fname = f"document_{doc_ref}.png"
         fpath = os.path.join(OUTDIR,fname)
         base_image.save(fpath,"PNG")
@@ -219,10 +249,13 @@ def make():
         pdf_path = os.path.join(OUTDIR,pdf_name)
         create_pdf_with_clickable_image(fpath, pdf_path, url=url)
 
+        track_img_url = url_for("track_image", doc_ref=doc_ref, _external=True)
         return render_template("made_file.html",
                                doc_ref=doc_ref,
                                file_url=url_for("download_generated", name=fname, _external=True),
                                file_kind="PNG",
+                               track_img_url=track_img_url,
+                               img_tag=f'<img src="{track_img_url}" alt="">',
                                pdf_url=url_for("download_generated", name=pdf_name, _external=True),
                                dl_pdf_url=url_for("dl_pdf", doc_ref=doc_ref, pdfname=pdf_name, _external=True))
     return render_template("make.html")
@@ -233,16 +266,44 @@ def clickable_redirect(doc_ref):
     ip = request.headers.get("X-Forwarded-For", request.remote_addr).split(",")[0].strip()
     ua = request.headers.get("User-Agent","")
     lat,lon,city,region,country = geo_ip(ip)
-    user_id = session.get("user_id","anonymous")
+    user_id = owner_of(doc_ref)
     insert_hit(doc_ref,user_id,ip,ua,lat,lon,city,region,country)
     return redirect("https://your-site.com/thank-you")
+
+@app.route("/track/<doc_ref>.png")
+@limiter.limit("120/minute")
+def track_image(doc_ref):
+    """Tracking-pixel style endpoint: logs the view, then serves the image.
+    Share this URL (or an <img> tag pointing at it) instead of the raw file,
+    so every view is logged back to the document's owner."""
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr).split(",")[0].strip()
+    ua = request.headers.get("User-Agent","")
+    lat,lon,city,region,country = geo_ip(ip)
+    insert_hit(doc_ref, owner_of(doc_ref), ip, ua, lat, lon, city, region, country)
+
+    path = os.path.join(OUTDIR, f"document_{doc_ref}.png")
+    if not os.path.exists(path):
+        # 1x1 transparent pixel fallback so the request still succeeds
+        px = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+            "890000000a49444154789c6360000002000154a24f6f0000000049454e44ae426082"
+        )
+        resp = Response(px, mimetype="image/png")
+    else:
+        with open(path, "rb") as f:
+            resp = Response(f.read(), mimetype="image/png")
+    # Prevent caching so repeat views are re-fetched (and re-logged).
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 @app.route("/dl_pdf/<doc_ref>/<pdfname>")
 def dl_pdf(doc_ref,pdfname):
     ip = request.headers.get("X-Forwarded-For", request.remote_addr).split(",")[0].strip()
     ua = request.headers.get("User-Agent","")
     lat,lon,city,region,country = geo_ip(ip)
-    user_id = session.get("user_id","anonymous")
+    user_id = owner_of(doc_ref)
     insert_hit(doc_ref,user_id,ip,ua,lat,lon,city,region,country)
     path = os.path.join(OUTDIR,pdfname)
     if not os.path.exists(path):
