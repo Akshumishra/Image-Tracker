@@ -117,14 +117,51 @@ init_db()
 # ------------- Geolocation Helper ---------------------
 # ======================================================
 
-def geo_ip(ip):
+# Local MaxMind GeoLite2 database — no rate limits, used as a fallback when
+# the ip-api.com free endpoint is unavailable or rate-limited (which happens
+# often on shared hosts like Render that share an outbound IP).
+GEO_DB_PATH = "GeoLite2-City.mmdb"
+_geo_reader = None
+try:
+    import geoip2.database
+    if os.path.exists(GEO_DB_PATH):
+        _geo_reader = geoip2.database.Reader(GEO_DB_PATH)
+except Exception:
+    _geo_reader = None
+
+def _geo_ipapi(ip):
     try:
-        r = requests.get(f"http://ip-api.com/json/{ip}?fields=status,message,lat,lon,city,regionName,country", timeout=4).json()
+        r = requests.get(
+            f"http://ip-api.com/json/{ip}?fields=status,message,lat,lon,city,regionName,country",
+            timeout=4,
+        ).json()
         if r.get("status") == "success":
             return r.get("lat"), r.get("lon"), r.get("city"), r.get("regionName"), r.get("country")
-    except:
+    except Exception:
         pass
-    return None, None, None, None, None
+    return None
+
+def _geo_local(ip):
+    if not _geo_reader:
+        return None
+    try:
+        c = _geo_reader.city(ip)
+        return (
+            c.location.latitude,
+            c.location.longitude,
+            c.city.name,
+            c.subdivisions.most_specific.name,
+            c.country.name,
+        )
+    except Exception:
+        return None
+
+def geo_ip(ip):
+    # Try the online service first (best city-level data), then fall back to
+    # the bundled local database so we still get country/coordinates when the
+    # online service is rate-limited or blocked.
+    result = _geo_ipapi(ip) or _geo_local(ip)
+    return result if result else (None, None, None, None, None)
 
 # ======================================================
 # ------------- PDF Helper -----------------------------
