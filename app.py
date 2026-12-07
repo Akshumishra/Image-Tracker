@@ -250,24 +250,49 @@ def make():
         create_pdf_with_clickable_image(fpath, pdf_path, url=url)
 
         track_img_url = url_for("track_image", doc_ref=doc_ref, _external=True)
+        view_url = url_for("view_image", doc_ref=doc_ref, _external=True)
         return render_template("made_file.html",
                                doc_ref=doc_ref,
                                file_url=url_for("download_generated", name=fname, _external=True),
                                file_kind="PNG",
+                               view_url=view_url,
                                track_img_url=track_img_url,
                                img_tag=f'<img src="{track_img_url}" alt="">',
                                pdf_url=url_for("download_generated", name=pdf_name, _external=True),
                                dl_pdf_url=url_for("dl_pdf", doc_ref=doc_ref, pdfname=pdf_name, _external=True))
     return render_template("make.html")
 
+def log_request_hit(doc_ref):
+    """Record a hit for this request (IP / UA / geo / owner)."""
+    ip = request.headers.get("X-Forwarded-For", request.remote_addr).split(",")[0].strip()
+    ua = request.headers.get("User-Agent", "")
+    lat, lon, city, region, country = geo_ip(ip)
+    insert_hit(doc_ref, owner_of(doc_ref), ip, ua, lat, lon, city, region, country)
+
+@app.route("/view/<doc_ref>")
+@limiter.limit("120/minute")
+def view_image(doc_ref):
+    """Cover landing page: silently logs the visitor, then shows the uploaded
+    image full-screen so the link looks like a normal shared photo."""
+    log_request_hit(doc_ref)
+    if not os.path.exists(os.path.join(OUTDIR, f"document_{doc_ref}.png")):
+        return "Not found", 404
+    img_url = url_for("inline_image", doc_ref=doc_ref)
+    return render_template("view.html", img_url=img_url)
+
+@app.route("/i/<doc_ref>.png")
+def inline_image(doc_ref):
+    """Serve the image inline WITHOUT logging (used by the /view page so the
+    visit is counted once, by /view, not twice)."""
+    path = os.path.join(OUTDIR, f"document_{doc_ref}.png")
+    if not os.path.exists(path):
+        return "Not found", 404
+    return send_file(path, mimetype="image/png")
+
 @app.route("/click/<doc_ref>")
 @limiter.limit("60/minute")
 def clickable_redirect(doc_ref):
-    ip = request.headers.get("X-Forwarded-For", request.remote_addr).split(",")[0].strip()
-    ua = request.headers.get("User-Agent","")
-    lat,lon,city,region,country = geo_ip(ip)
-    user_id = owner_of(doc_ref)
-    insert_hit(doc_ref,user_id,ip,ua,lat,lon,city,region,country)
+    log_request_hit(doc_ref)
     return redirect("https://your-site.com/thank-you")
 
 @app.route("/track/<doc_ref>.png")

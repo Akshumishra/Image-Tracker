@@ -4,8 +4,11 @@
 <div class="card">
   <p><strong>Track ID:</strong> {{ doc_ref  }}</p>
 
-  <p><strong>Tracked image link</strong> (share this — every view is logged):</p>
-  <p><a class="btn" href="{{ track_img_url }}">Open tracked image</a></p>
+  <p><strong>Share link</strong> (opens the image full-screen; every visitor is logged):</p>
+  <p><a class="btn" href="{{ view_url }}">Open image page</a></p>
+  <p><input type="text" readonly value="{{ view_url }}" style="width:100%;" onclick="this.select()"></p>
+
+  <p style="margin-top:14px;"><strong>Raw tracking-pixel link</strong> (for embedding in a web page / email):</p>
   <p><input type="text" readonly value="{{ track_img_url }}" style="width:100%;" onclick="this.select()"></p>
 
   <p><strong>HTML / email embed code:</strong></p>
