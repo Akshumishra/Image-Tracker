@@ -25,6 +25,26 @@ DB_FILE = os.path.join("generated", "hits.db")
 OUTDIR = "generated"
 os.makedirs(OUTDIR, exist_ok=True)
 
+# Use PostgreSQL when DATABASE_URL is set (persists across Render deploys);
+# otherwise fall back to local SQLite for development.
+DATABASE_URL = os.environ.get("DATABASE_URL")
+IS_PG = bool(DATABASE_URL)
+if IS_PG:
+    import psycopg2
+    import psycopg2.errors
+    # Render/Heroku sometimes provide the legacy "postgres://" scheme.
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    PLACEHOLDER = "%s"
+    INTEGRITY_ERRORS = (psycopg2.IntegrityError,)
+else:
+    PLACEHOLDER = "?"
+    INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+
+def _sql(s):
+    """Queries are written with '?' placeholders; translate for Postgres."""
+    return s.replace("?", PLACEHOLDER) if IS_PG else s
+
 app = Flask(__name__, template_folder="templates", static_folder="static")
 # Behind Render/Heroku the app sits behind a proxy. Trust one layer of
 # X-Forwarded-* so url_for(_external=True) builds correct https links and
@@ -44,34 +64,38 @@ limiter.init_app(app)
 # ======================================================
 
 def get_conn():
+    if IS_PG:
+        return psycopg2.connect(DATABASE_URL)
     return sqlite3.connect(DB_FILE)
 
 def init_db():
+    serial = "SERIAL PRIMARY KEY" if IS_PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    real = "DOUBLE PRECISION" if IS_PG else "REAL"
     conn = get_conn()
     c = conn.cursor()
-    c.execute('''
+    c.execute(f'''
     CREATE TABLE IF NOT EXISTS hits (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id {serial},
         doc_ref TEXT,
         user_id TEXT,
         ip TEXT,
         ua TEXT,
         ts TEXT,
-        lat REAL,
-        lon REAL,
+        lat {real},
+        lon {real},
         city TEXT,
         region TEXT,
         country TEXT
     )''')
-    c.execute('''
+    c.execute(f'''
     CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id {serial},
         username TEXT UNIQUE,
         password TEXT
     )''')
-    c.execute('''
+    c.execute(f'''
     CREATE TABLE IF NOT EXISTS documents (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id {serial},
         doc_ref TEXT UNIQUE,
         user_id TEXT
     )''')
@@ -81,14 +105,21 @@ def init_db():
 def register_document(doc_ref, user_id):
     conn = get_conn()
     c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO documents (doc_ref, user_id) VALUES (?, ?)", (doc_ref, user_id))
+    if IS_PG:
+        c.execute(
+            "INSERT INTO documents (doc_ref, user_id) VALUES (%s, %s) "
+            "ON CONFLICT (doc_ref) DO UPDATE SET user_id = EXCLUDED.user_id",
+            (doc_ref, user_id),
+        )
+    else:
+        c.execute("INSERT OR REPLACE INTO documents (doc_ref, user_id) VALUES (?, ?)", (doc_ref, user_id))
     conn.commit()
     conn.close()
 
 def owner_of(doc_ref):
     conn = get_conn()
     c = conn.cursor()
-    c.execute("SELECT user_id FROM documents WHERE doc_ref = ?", (doc_ref,))
+    c.execute(_sql("SELECT user_id FROM documents WHERE doc_ref = ?"), (doc_ref,))
     row = c.fetchone()
     conn.close()
     return row[0] if row else "unknown"
@@ -96,17 +127,17 @@ def owner_of(doc_ref):
 def insert_hit(doc_ref, user_id, ip, ua, lat=None, lon=None, city=None, region=None, country=None):
     conn = get_conn()
     c = conn.cursor()
-    c.execute('''
+    c.execute(_sql('''
         INSERT INTO hits (doc_ref, user_id, ip, ua, ts, lat, lon, city, region, country)
         VALUES (?,?,?,?,?,?,?,?,?,?)
-    ''', (doc_ref, user_id, ip, ua, datetime.datetime.now().isoformat()+"Z", lat, lon, city, region, country))
+    '''), (doc_ref, user_id, ip, ua, datetime.datetime.now().isoformat()+"Z", lat, lon, city, region, country))
     conn.commit()
     conn.close()
 
 def fetch_hits(limit=1000):
     conn = get_conn()
     c = conn.cursor()
-    c.execute('SELECT * FROM hits ORDER BY id DESC LIMIT ?', (limit,))
+    c.execute(_sql('SELECT * FROM hits ORDER BY id DESC LIMIT ?'), (limit,))
     rows = c.fetchall()
     conn.close()
     return rows
@@ -209,15 +240,17 @@ def register():
 
         hashed_pw = generate_password_hash(password)
 
+        conn = get_conn()
         try:
-            conn = get_conn()
             c = conn.cursor()
-            c.execute("INSERT INTO users (username, password) VALUES (?, ?)", (username, hashed_pw))
+            c.execute(_sql("INSERT INTO users (username, password) VALUES (?, ?)"), (username, hashed_pw))
             conn.commit()
-            conn.close()
-        except sqlite3.IntegrityError:
+        except INTEGRITY_ERRORS:
+            conn.rollback()
             flash("Username already taken.", "error")
             return redirect(url_for("register"))
+        finally:
+            conn.close()
 
         flash("Registration successful. Please log in.", "success")
         return redirect(url_for("login"))
@@ -241,7 +274,7 @@ def login():
         # Normal user login
         conn = get_conn()
         c = conn.cursor()
-        c.execute("SELECT id, password FROM users WHERE username = ?", (username,))
+        c.execute(_sql("SELECT id, password FROM users WHERE username = ?"), (username,))
         user = c.fetchone()
         conn.close()
 
@@ -392,7 +425,7 @@ def logs():
         user_id = session.get("user_id")
         conn = get_conn()
         c = conn.cursor()
-        c.execute("SELECT * FROM hits WHERE user_id = ? ORDER BY id DESC LIMIT 1000", (user_id,))
+        c.execute(_sql("SELECT * FROM hits WHERE user_id = ? ORDER BY id DESC LIMIT 1000"), (str(user_id),))
         rows = c.fetchall()
         conn.close()
 
