@@ -4,7 +4,7 @@ databases:
 
 services:
   - type: web
-    name: surprice
+    name: surprise
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
